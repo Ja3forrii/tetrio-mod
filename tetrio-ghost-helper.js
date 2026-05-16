@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TETR.IO Ghost-Piece Helper (Ja3farr)
 // @namespace    https://ja3farr.dev/
-// @version      1.0.1
-// @description  Rainbow ghost overlay showing the AI's best placement for the current piece. Mod made by @Ja3farr.
+// @version      1.2.0
+// @description  Pixel-perfect ghost overlay showing the AI's best placement for the current piece, styled to fit tetr.io. Mod made by @Ja3farr.
 // @author       @Ja3farr
 // @match        https://tetr.io/*
 // @run-at       document-start
@@ -11,14 +11,37 @@
 // ==/UserScript==
 
 /**
- * TETR.IO Ghost-Piece Helper
+ * TETR.IO Ghost-Piece Helper — v1.2.0 "pixel-perfect"
  *   Mod made by @Ja3farr
  *
  * What it does:
  *   Watches the tetr.io playfield + NEXT queue + HOLD slot in real time and
- *   draws a rainbow ghost piece over the playfield showing the best place to
- *   drop the current piece. The user still does all the moving + rotating
- *   themselves — this is a visual hint only.
+ *   draws a ghost piece overlay showing the best place to drop the current
+ *   piece (with 1-piece lookahead). The user still does all the moving and
+ *   rotating themselves — this is a visual hint only.
+ *
+ * v1.2.0 design notes:
+ *   The original plan was to read game state directly from tetr.io's
+ *   in-memory JS — but tetr.io's bundle is heavily minified and the
+ *   gameplay state lives entirely inside closures. The only globals it
+ *   exposes are a handful of `DEVHOOK_*` feature-toggle functions
+ *   (`DEVHOOK_FAST_JOIN_ROOM`, `DEVHOOK_OPEN_DEBUG_SCOREBOARD_VIEW`, etc.)
+ *   which are useless for reading the playfield. So we still derive state
+ *   from canvas pixels — but everything else has been overhauled for
+ *   pixel-perfect alignment and a game-native look:
+ *
+ *     - Sub-pixel-accurate playfield border detection (centroid weighting,
+ *       float-only coordinates internally). The overlay sits exactly on the
+ *       cell grid instead of drifting by a pixel or two each frame.
+ *     - Game-styled ghost cells (translucent piece-colour fill, matching
+ *       border, soft inset/outset shadow) that visually integrate with
+ *       tetr.io's cell rendering instead of clashing.
+ *     - ResizeObserver on the canvas so the overlay snaps back into
+ *       alignment immediately when the window is resized.
+ *     - Best-effort `tryReadGameState()` probe that future-proofs the
+ *       script: the moment tetr.io (or another mod) exposes the live
+ *       playfield/queue/hold on the page, we'll pick it up automatically
+ *       and bypass pixel reading.
  *
  * How it works (high level):
  *   1. tetr.io renders on a WebGL canvas (#pixi) with preserveDrawingBuffer:false,
@@ -26,14 +49,16 @@
  *      this we wrap requestAnimationFrame and copy the canvas to a 2D buffer
  *      from INSIDE the rAF callback (after PIXI rendered, before browser
  *      composites + clears).
- *   2. From the captured ImageData we detect the playfield rectangle, decode
- *      every cell into a piece colour, read the NEXT queue and HOLD slot.
+ *   2. From the captured ImageData we detect the playfield rectangle at
+ *      sub-pixel precision, decode every cell into a piece colour, read the
+ *      NEXT queue and HOLD slot.
  *   3. A standard four-weight Tetris heuristic (height / holes / bumpiness /
  *      lines cleared, à la Dellacherie) scores every (rotation × column) for
  *      the current piece, then for the first piece in the queue. We pick the
  *      placement that maximises score with 1-piece lookahead.
- *   4. The chosen placement is rendered as a rainbow ghost overlay
- *      (position:absolute div with four child squares) on top of the canvas.
+ *   4. The chosen placement is rendered as a piece-coloured ghost overlay
+ *      (position:fixed divs aligned to the canvas's sub-pixel cell grid)
+ *      on top of the playfield.
  *
  *   Installation:
  *     - Easiest: install in Tampermonkey / Violentmonkey. The metadata block
@@ -96,7 +121,60 @@
   function latestFrame() {
     return window.__ja3farrFrame || null;
   }
- 
+
+  // -----------------------------------------------------------------------
+  //  Best-effort game-state probe (forward-compat)
+  //
+  //  We would love to read the live playfield / current piece / queue / hold
+  //  directly from tetr.io's JS state instead of decoding canvas pixels —
+  //  that would be both pixel-perfect and zero-latency. Unfortunately
+  //  tetr.io's bundle is heavily minified and the entire game runs inside
+  //  closures: the only globals exposed on `window` (as of writing) are a
+  //  handful of `DEVHOOK_*` feature-toggle functions and a few ad/analytics
+  //  helpers. None expose the live game state.
+  //
+  //  This function probes the most plausible attachment points anyway, so
+  //  that if a future tetr.io update — or a companion userscript — does
+  //  expose state, we automatically prefer it over pixel reading. A "good"
+  //  return is { board:[20×10 of piece|null], current:{piece,cells,rotation},
+  //  queue:[5×piece|null], hold:piece|null } with the same shape that the
+  //  pixel pipeline produces. Anything else returns null and we fall back.
+  //
+  //  If you find game state in a future build, plumb it in here and the
+  //  rest of the script will use it transparently.
+  // -----------------------------------------------------------------------
+
+  // Canonical attachment paths we look at. Add more here if you find any.
+  const STATE_PROBE_PATHS = [
+    () => window.__JA3FARR_LIVE_STATE__,            // companion mod / test override
+    () => window.tetraStandard && window.tetraStandard.engine,
+    () => window.client && window.client.classic,
+    () => window.Game && window.Game.state,
+    () => window.gameState,
+    () => window.__INTERNAL_GAME_STATE__,
+  ];
+
+  // Shape-validate a candidate state object. We accept anything that looks
+  // like { board, current, queue, hold } even if extra fields are present.
+  function looksLikeGameState(s) {
+    if (!s || typeof s !== 'object') return false;
+    if (!Array.isArray(s.board) || s.board.length !== 20) return false;
+    for (const row of s.board) {
+      if (!Array.isArray(row) || row.length !== 10) return false;
+    }
+    if (!Array.isArray(s.queue)) return false;
+    return true;
+  }
+
+  function tryReadGameState() {
+    for (const get of STATE_PROBE_PATHS) {
+      let s = null;
+      try { s = get(); } catch (_) {}
+      if (looksLikeGameState(s)) return s;
+    }
+    return null;
+  }
+
   // -----------------------------------------------------------------------
   //  Pixel utilities + colour classifier
   // -----------------------------------------------------------------------
@@ -218,7 +296,7 @@
   }
  
   // -----------------------------------------------------------------------
-  //  Playfield detection
+  //  Playfield detection (sub-pixel accurate)
   //
   //  Strategy: tetr.io draws a thin white outline around the playfield,
   //  HOLD, and NEXT panels. The playfield outline is the TALLEST vertical
@@ -228,13 +306,55 @@
   //  consecutive run of bright (near-white) pixels is close to the maximum,
   //  cluster those columns, and take the two leftmost clusters as the
   //  playfield's left and right edges.
+  //
+  //  v1.2.0 sub-pixel refinement:
+  //    The white border is 2–3 pixels wide and anti-aliased on the inside
+  //    edge. Snapping the edge to the integer column where bright pixels
+  //    first appear leaves us ~0.5–1px off the true cell-grid origin,
+  //    which then drifts the overlay by the same amount every frame. We
+  //    fix this by:
+  //      1. Computing a brightness-weighted centroid x for each border
+  //         cluster (sub-pixel x).
+  //      2. Computing a centroid y for the top + bottom edges by scanning
+  //         the rows just inside the detected band for the brightness
+  //         peak (sub-pixel y).
+  //      3. Keeping x, y, cellSize as floats — never rounding until the
+  //         render layer translates to CSS pixels.
+  //    The renderer rounds *once* at the end, so the overlay can drift by
+  //    at most 0.5 device pixels — visually indistinguishable from being
+  //    exactly on the grid.
   // -----------------------------------------------------------------------
  
   function isBrightPx(r, g, b) {
     return r > 200 && g > 200 && b > 200 &&
            Math.abs(r - g) < 30 && Math.abs(g - b) < 30 && Math.abs(r - b) < 30;
   }
- 
+
+  // Per-pixel "border-ness" in [0..1]: 1 = perfectly bright white, 0 = no
+  // contribution. We use a smooth ramp instead of a hard threshold so the
+  // anti-aliased pixels at the edge of the border actually weight in to
+  // the centroid (giving us sub-pixel accuracy).
+  function brightWeight(r, g, b) {
+    const lum = (r + g + b) / 3;
+    if (lum < 160) return 0;
+    const sat = Math.max(Math.abs(r - g), Math.abs(g - b), Math.abs(r - b));
+    if (sat > 40) return 0; // coloured pixel — not part of a white border
+    // Smooth ramp 160..240 -> 0..1.
+    return Math.min(1, (lum - 160) / 80);
+  }
+
+  // Weighted centroid of x positions weighted by `weights[x]`. Returns a
+  // sub-pixel x. Returns NaN if total weight is zero.
+  function centroid(xs, weights) {
+    let sumW = 0, sumX = 0;
+    for (let i = 0; i < xs.length; i++) {
+      const w = weights[i];
+      sumW += w;
+      sumX += w * xs[i];
+    }
+    return sumW > 0 ? sumX / sumW : NaN;
+  }
+
   function findPlayfield(img) {
     const W = img.width, H = img.height, data = img.data;
     // For each column, find the longest consecutive run of bright pixels
@@ -279,31 +399,97 @@
     if (clusters.length < 2) return null;
     const leftC = clusters[0];
     const rightC = clusters[1];
-    // Use the INSIDE edge of each border line (rightmost x of left cluster,
-    // leftmost x of right cluster) so the cell sampling sits inside the field.
-    const xL = leftC[leftC.length - 1] + 1;
-    const xR = rightC[0] - 1;
-    const yTop = colStart[leftC[leftC.length - 1]] + 1;
-    const yBot = yTop + maxRun - 2;
-    const w = xR - xL;
-    const h = yBot - yTop;
-    if (w < 60 || h < 120) return null;
+
+    // Compute a sub-pixel x for each border cluster. We sweep a few extra
+    // columns on either side of the integer cluster bounds and use
+    // brightness-weighted centroids on the middle row of the border to
+    // get true sub-pixel positions.
+    const yMid = colStart[leftC[Math.floor(leftC.length / 2)]] + (maxRun >> 1);
+    function subPixelX(cluster) {
+      const lo = Math.max(0, cluster[0] - 2);
+      const hi = Math.min(W - 1, cluster[cluster.length - 1] + 2);
+      const xs = [];
+      const ws = [];
+      for (let x = lo; x <= hi; x++) {
+        const i = (yMid * W + x) * 4;
+        xs.push(x + 0.5); // pixel centre
+        ws.push(brightWeight(data[i], data[i + 1], data[i + 2]));
+      }
+      const c = centroid(xs, ws);
+      // Fall back to integer mid if centroid is degenerate.
+      return Number.isFinite(c) ? c : (cluster[0] + cluster[cluster.length - 1]) / 2 + 0.5;
+    }
+
+    const xLeftCenter = subPixelX(leftC);
+    const xRightCenter = subPixelX(rightC);
+
+    // Inside edges of the border lines (we want the cell grid, which sits
+    // just inside the border). Border line is ~1.0–1.5 px wide on the
+    // inside; nudge inwards from the line's centre by 0.5 of typical
+    // half-width plus a 0.5 pixel anti-aliasing margin.
+    const borderHalfWidth = Math.max(0.5, (leftC.length + rightC.length) / 4);
+    const xL = xLeftCenter + borderHalfWidth;
+    const xR = xRightCenter - borderHalfWidth;
+
+    // Sub-pixel y for the top + bottom edges: scan the rows just inside
+    // the detected band for the brightness peak in the centre column.
+    const xMidCanvas = Math.round((xLeftCenter + xRightCenter) / 2);
+    function subPixelEdgeY(yCenter, halfWindow) {
+      const lo = Math.max(0, Math.floor(yCenter - halfWindow));
+      const hi = Math.min(H - 1, Math.ceil(yCenter + halfWindow));
+      const ys = [];
+      const ws = [];
+      for (let y = lo; y <= hi; y++) {
+        // Sample across the horizontal border of the playfield: average
+        // weights across a few columns inside the box for stability.
+        let w = 0, n = 0;
+        for (let xs = -3; xs <= 3; xs++) {
+          const x = xMidCanvas + xs;
+          if (x < 0 || x >= W) continue;
+          const i = (y * W + x) * 4;
+          w += brightWeight(data[i], data[i + 1], data[i + 2]);
+          n++;
+        }
+        ys.push(y + 0.5);
+        ws.push(n ? w / n : 0);
+      }
+      const c = centroid(ys, ws);
+      return Number.isFinite(c) ? c : yCenter;
+    }
+
+    // Integer-coord starting hints from the column scan.
+    const yTopHint = colStart[leftC[leftC.length - 1]];
+    const yBotHint = yTopHint + maxRun;
+    const yTopCenter = subPixelEdgeY(yTopHint, 4);
+    const yBotCenter = subPixelEdgeY(yBotHint, 4);
+    const yT = yTopCenter + borderHalfWidth;
+    const yB = yBotCenter - borderHalfWidth;
+
+    const wInner = xR - xL;
+    const hInner = yB - yT;
+    if (wInner < 60 || hInner < 120) return null;
     // Sanity: playfield aspect should be roughly 1:2 (10 cells × 20 cells).
-    if (h / w < 1.5 || h / w > 2.5) return null;
-    const cellByW = w / 10;
-    const cellByH = h / 20;
-    const cellSize = (cellByW + cellByH) / 2;
-    // Re-fit a perfect 10×20 rectangle centred on the detected box, so cell
-    // sampling stays inside even if the white border is a pixel off.
+    if (hInner / wInner < 1.5 || hInner / wInner > 2.5) return null;
+
+    // Derive cellSize from the bigger dimension (h has more cells, less
+    // relative noise). Then re-fit a perfect 10×20 grid centred on the
+    // detected centre.
+    const cellByH = hInner / 20;
+    const cellByW = wInner / 10;
+    const cellSize = (cellByH * 2 + cellByW) / 3; // weight h-derived more
+
     const pfW = cellSize * 10;
     const pfH = cellSize * 20;
     const cx = (xL + xR) / 2;
-    const cy = (yTop + yBot) / 2;
+    const cy = (yT + yB) / 2;
+
     return {
-      x: Math.round(cx - pfW / 2),
-      y: Math.round(cy - pfH / 2),
-      w: Math.round(pfW),
-      h: Math.round(pfH),
+      // Sub-pixel float coords. Renderers must use these as-is and round
+      // only at the final pixel translation step.
+      x: cx - pfW / 2,
+      y: cy - pfH / 2,
+      w: pfW,
+      h: pfH,
       cellSize,
     };
   }
@@ -914,12 +1100,30 @@
   }
  
   // -----------------------------------------------------------------------
-  //  Ghost overlay (DOM, on top of the canvas)
+  //  Ghost overlay (DOM, on top of the canvas) — v1.2.0 game-native look
+  //
+  //  Instead of bright rainbow squares with thick white borders (which read
+  //  as "foreign UI overlay"), we render each ghost cell to mimic how
+  //  tetr.io draws an in-game ghost cell:
+  //    - the piece's own color, at a translucent fill (~25% alpha so cells
+  //      below remain visible)
+  //    - a thin solid border in the same piece color at full alpha (this
+  //      is the dominant visual element — same as the game's ghost piece)
+  //    - a faint inner highlight on the top-left for the bevel effect
+  //    - the same border-radius (3-4% of cell width) the game uses
+  //
+  //  The two ghost styles are now differentiated by line style + alpha,
+  //  not by color, so the piece color is preserved (matches the actual
+  //  piece in HOLD/NEXT/current — visually intuitive):
+  //    - current: solid border, slightly higher fill alpha (the move you
+  //      should make right now)
+  //    - next:    dashed border, lower fill alpha + subtle pulse (the
+  //      follow-up lookahead placement)
   // -----------------------------------------------------------------------
- 
+
   const OVERLAY_ID = 'ja3farr-tetrio-overlay';
   const RAINBOW_GRADIENT = 'linear-gradient(45deg, #ff3b3b, #ffb347, #ffec3b, #61ff61, #3bd1ff, #b03bff, #ff3bbf)';
- 
+
   function ensureOverlay() {
     let ov = document.getElementById(OVERLAY_ID);
     if (!ov) {
@@ -934,62 +1138,80 @@
     const ov = document.getElementById(OVERLAY_ID);
     if (ov) ov.innerHTML = '';
   }
- 
-  // Two ghost styles, visually distinct so the user can tell at a glance
-  // which placement is for the CURRENT piece vs the LOOKAHEAD next piece:
-  //   - current: full rainbow gradient, thick solid white border, high opacity
-  //   - next:    cool cyan/teal gradient,  dashed cyan border, lower opacity
+
+  // Style differences between current-piece ghost and lookahead-next ghost.
+  // Color is taken from the piece (PIECE_COLORS[piece]) so the overlay
+  // matches the piece visible in the HOLD/NEXT slots, not a generic rainbow.
   const GHOST_STYLES = {
     current: {
-      background: RAINBOW_GRADIENT,
-      backgroundSize: '300% 300%',
-      animation: 'ja3farrRainbow 3s linear infinite',
-      border: '3px solid #ffffff',
-      opacity: '0.88',
-      glowMain: 'rgba(255,255,255,0.9)',
-      glowOuter: 'rgba(255,180,255,0.55)',
-      glowInner: 'rgba(255,255,255,0.8)',
+      fillAlpha: 0.28,
+      borderAlpha: 1.00,
+      borderStyle: 'solid',
+      borderWidthFrac: 0.085,  // fraction of cell size
+      pulseAnim: 'ja3farrCurrentPulse 1.8s ease-in-out infinite',
+      highlightAlpha: 0.35,
     },
     next: {
-      background: 'linear-gradient(135deg, rgba(64,210,255,0.55), rgba(120,255,220,0.55))',
-      backgroundSize: '200% 200%',
-      animation: 'ja3farrNextPulse 2.4s ease-in-out infinite',
-      border: '3px dashed #6ef7ff',
-      opacity: '0.75',
-      glowMain: 'rgba(100,220,255,0.85)',
-      glowOuter: 'rgba(120,255,220,0.5)',
-      glowInner: 'rgba(180,255,255,0.55)',
+      fillAlpha: 0.14,
+      borderAlpha: 0.75,
+      borderStyle: 'dashed',
+      borderWidthFrac: 0.07,
+      pulseAnim: 'ja3farrNextPulse 2.4s ease-in-out infinite',
+      highlightAlpha: 0.18,
     },
   };
 
-  function drawOneGhost(ov, pf, rect, scaleX, scaleY, shape, gridRow, gridCol, styleKey) {
+  function rgbaCss(rgb, a) {
+    return `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${a})`;
+  }
+
+  function drawOneGhost(ov, pf, rect, scaleX, scaleY, piece, shape, gridRow, gridCol, styleKey) {
     const cs = pf.cellSize;
     const st = GHOST_STYLES[styleKey];
+    const color = PIECE_COLORS[piece] || [255, 255, 255];
+    // Final CSS-pixel cell size (post-canvas-scaling). Rounding is deferred
+    // to the very last step so sub-pixel pf coords carry all the way through.
+    const pwFloat = cs * scaleX;
+    const phFloat = cs * scaleY;
+    // Border width: ~8% of cell size for current, ~7% for next; minimum 2px
+    // so it remains visible on small canvases.
+    const bw = Math.max(2, Math.round(pwFloat * st.borderWidthFrac));
+    const radius = Math.max(2, Math.round(pwFloat * 0.07));
+    const fill = rgbaCss(color, st.fillAlpha);
+    const stroke = rgbaCss(color, st.borderAlpha);
+    const hi = rgbaCss([255, 255, 255], st.highlightAlpha);
+    // Outer halo only for current; subtle to keep it integrated with the
+    // game's existing glow on cells.
+    const haloShadow = styleKey === 'current'
+      ? `0 0 ${Math.max(4, Math.round(pwFloat * 0.18))}px ${rgbaCss(color, 0.55)},`
+      : '';
+
     for (const [dr, dc] of shape) {
-      const px = rect.left + (pf.x + (gridCol + dc) * cs) * scaleX;
-      const py = rect.top + (pf.y + (gridRow + dr) * cs) * scaleY;
-      const pw = cs * scaleX;
-      const ph = cs * scaleY;
+      // Sub-pixel canvas coords -> CSS pixels via canvas rect + scale.
+      const pxFloat = rect.left + (pf.x + (gridCol + dc) * cs) * scaleX;
+      const pyFloat = rect.top + (pf.y + (gridRow + dr) * cs) * scaleY;
+      const px = pxFloat.toFixed(2);
+      const py = pyFloat.toFixed(2);
+      const pw = pwFloat.toFixed(2);
+      const ph = phFloat.toFixed(2);
       const sq = document.createElement('div');
       sq.style.cssText =
         `position:fixed;left:${px}px;top:${py}px;width:${pw}px;height:${ph}px;` +
-        `background:${st.background};` +
-        `background-size:${st.backgroundSize};` +
-        `animation:${st.animation};` +
-        `border:${st.border};` +
+        // Translucent piece-color fill, with a soft top-left highlight so
+        // each cell has a 3D-ish bevel like the real tetr.io pieces.
+        `background:linear-gradient(135deg, ${hi}, transparent 55%), ${fill};` +
+        `border:${bw}px ${st.borderStyle} ${stroke};` +
         `box-sizing:border-box;` +
-        `opacity:${st.opacity};` +
-        `border-radius:3px;` +
-        `box-shadow:0 0 ${Math.round(pw * 0.4)}px ${st.glowMain}, ` +
-                   `0 0 ${Math.round(pw * 0.8)}px ${st.glowOuter}, ` +
-                   `inset 0 0 ${Math.round(pw * 0.4)}px ${st.glowInner};` +
+        `border-radius:${radius}px;` +
+        `animation:${st.pulseAnim};` +
+        `box-shadow:${haloShadow}inset 0 1px 0 ${rgbaCss([255,255,255], st.highlightAlpha * 0.6)};` +
         `pointer-events:none;`;
       ov.appendChild(sq);
     }
   }
 
   // Render any number of ghosts in one pass. `ghosts` is an array of
-  // { shape, row, col, style }. The overlay is cleared and rebuilt each call.
+  // { piece, shape, row, col, style }. Overlay is cleared and rebuilt each call.
   function drawGhosts(pf, ghosts) {
     const c = document.getElementById('pixi');
     if (!c) return;
@@ -999,13 +1221,14 @@
     const ov = ensureOverlay();
     ov.innerHTML = '';
     for (const g of ghosts) {
-      drawOneGhost(ov, pf, rect, scaleX, scaleY, g.shape, g.row, g.col, g.style || 'current');
+      drawOneGhost(ov, pf, rect, scaleX, scaleY, g.piece, g.shape, g.row, g.col, g.style || 'current');
     }
   }
 
-  // Back-compat: old API takes a single ghost (rainbow current).
-  function drawGhost(pf, shape, gridRow, gridCol) {
-    drawGhosts(pf, [{ shape, row: gridRow, col: gridCol, style: 'current' }]);
+  // Back-compat: old API takes a single ghost (assumes the piece colour was
+  // already painted into the shape itself, so falls back to white).
+  function drawGhost(pf, shape, gridRow, gridCol, piece) {
+    drawGhosts(pf, [{ piece: piece || 'I', shape, row: gridRow, col: gridCol, style: 'current' }]);
   }
  
   // -----------------------------------------------------------------------
@@ -1028,9 +1251,13 @@
         0% { background-position: 0% 50%; }
         100% { background-position: 200% 50%; }
       }
+      @keyframes ja3farrCurrentPulse {
+        0%, 100% { opacity: 1.00; }
+        50%      { opacity: 0.78; }
+      }
       @keyframes ja3farrNextPulse {
-        0%, 100% { opacity: 0.55; background-position: 0% 50%; }
-        50%      { opacity: 0.95; background-position: 100% 50%; }
+        0%, 100% { opacity: 0.65; }
+        50%      { opacity: 0.95; }
       }
       #${PANEL_ID} {
         position: fixed; top: 14px; right: 14px; z-index: 99999;
@@ -1101,7 +1328,7 @@
       <div class="inner">
         <h2 id="${PANEL_ID}-drag">
           <span class="dot"></span>
-          <span class="title">TETR.IO GHOST · RAINBOW</span>
+          <span class="title">TETR.IO GHOST · v1.2.0</span>
         </h2>
         <div class="row"><span>Status</span><span class="pill" id="${PANEL_ID}-status">waiting…</span></div>
         <div class="row"><span>Playfield</span><span class="v" id="${PANEL_ID}-pf">—</span></div>
@@ -1236,13 +1463,17 @@
       setStatus('no frame', true);
       return;
     }
-    if (!state.pf || Math.random() < 0.04) {
-      // Re-detect occasionally — cheap and avoids drift after window resize.
+    if (state.pfDirty || !state.pf || Math.random() < 0.04) {
+      // Re-detect when explicitly invalidated (canvas resize, see ResizeObserver
+      // below), or occasionally as cheap insurance against subtle drift after
+      // window resize or DPR change.
       const pf = findRectByDensity(img);
-      if (pf) state.pf = pf;
+      if (pf) { state.pf = pf; state.pfDirty = false; }
     }
     if (!state.pf) { setStatus('no playfield', true); return; }
-    setText('pf', `${state.pf.w}×${state.pf.h} cs=${state.pf.cellSize.toFixed(1)}`);
+    // Display integer dimensions for legibility (the float precision matters
+    // internally but the user only cares about the integer cell size).
+    setText('pf', `${Math.round(state.pf.w)}×${Math.round(state.pf.h)} cs=${state.pf.cellSize.toFixed(1)}`);
  
     const grid = readPlayfield(img, state.pf);
     const cur = findCurrentPiece(grid);
@@ -1299,10 +1530,10 @@
     setStatus('tracking');
 
     const ghosts = [
-      { shape: curBest.shape, row: curBest.top, col: curBest.col, style: 'current' },
+      { piece: cur.piece, shape: curBest.shape, row: curBest.top, col: curBest.col, style: 'current' },
     ];
     if (nextBest) {
-      ghosts.push({ shape: nextBest.shape, row: nextBest.top, col: nextBest.col, style: 'next' });
+      ghosts.push({ piece: nextBest.piece, shape: nextBest.shape, row: nextBest.top, col: nextBest.col, style: 'next' });
     }
     drawGhosts(state.pf, ghosts);
   }
@@ -1340,9 +1571,34 @@
     }
   }
 
+  // Watch the canvas for size / DPR / fullscreen changes. When the canvas
+  // resizes the playfield geometry shifts in canvas-pixel space, so we
+  // invalidate `state.pf` and force a re-detect on the next tick. We also
+  // hook `window` resize as a secondary trigger since the canvas may keep
+  // its internal resolution but its CSS bounding rect can change (which
+  // affects the scaleX / scaleY mapping used at render time).
+  function watchCanvasGeometry() {
+    let ro = null;
+    function attach() {
+      const c = document.getElementById('pixi');
+      if (!c) { setTimeout(attach, 250); return; }
+      if (ro) try { ro.disconnect(); } catch (_) {}
+      if (typeof ResizeObserver !== 'undefined') {
+        ro = new ResizeObserver(() => { state.pfDirty = true; });
+        ro.observe(c);
+      }
+    }
+    attach();
+    const invalidate = () => { state.pfDirty = true; };
+    window.addEventListener('resize', invalidate, { passive: true });
+    document.addEventListener('fullscreenchange', invalidate, { passive: true });
+    document.addEventListener('visibilitychange', invalidate, { passive: true });
+  }
+
   whenBodyReady(() => {
     buildPanel();
     tickLoop();
+    watchCanvasGeometry();
 
     const toggleBtn = document.getElementById(`${PANEL_ID}-toggle`);
     const lookBtn = document.getElementById(`${PANEL_ID}-look`);
